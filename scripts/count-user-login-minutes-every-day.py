@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 SSH Session Duration Calculator
-- Parses /var/log/secure* files with sudo privileges
+- Parses SSH authentication logs (RHEL/CentOS /var/log/secure*,
+  Debian/Ubuntu /var/log/auth.log*, or journald as a fallback)
 - Calculates daily SSH login duration per user
 - Supports debug mode for testing specific dates
 """
@@ -10,23 +11,129 @@ import os
 import re
 import sys
 import csv
+import gzip
 from datetime import datetime, timedelta, time
 from collections import defaultdict
 from tempfile import NamedTemporaryFile
 import argparse
 import subprocess
 
+# Log file name prefixes used by the common Linux distributions.
+LOG_FILE_PREFIXES = ("secure", "auth.log")
+
+TIMESTAMP_PATTERN = (
+    r"(?:"
+    r"\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}"  # Classic syslog: "Dec  1 10:00:00"
+    r"|"
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"  # ISO-8601
+    r")"
+)
+
+SESSION_LINE_RE = re.compile(
+    r"^(" + TIMESTAMP_PATTERN + r").*?"  # Timestamp
+    r"(?:sshd|sshd-session)\[(\d+)\]:.*"  # Pid (newer OpenSSH logs "sshd-session")
+    r"pam_unix\(sshd:session\): session (opened|closed)"  # Event type
+    r" for user ([\w.-]+)",  # Username
+    re.IGNORECASE,
+)
+
 
 def get_secure_logs():
-    """Get list of secure log files (including rotated ones)"""
+    """Get list of SSH auth log files (including rotated/compressed ones)"""
+    try:
+        entries = os.listdir("/var/log")
+    except OSError as e:
+        raise RuntimeError(f"Failed to list /var/log: {e}")
+
     sorted_logs = sorted(
         f
-        for f in os.listdir("/var/log")
-        if f.startswith("secure") and not f.endswith(".tmp")
+        for f in entries
+        if f.startswith(LOG_FILE_PREFIXES)
+        and not f.endswith(".tmp")
+        and os.path.isfile(os.path.join("/var/log", f))
     )
     for log in sorted_logs:
-        print(f"Found log: {log}")
+        print(f"Found log: {log}", flush=True)
     return sorted_logs
+
+
+def run_command(cmd, timeout=60):
+    """Run a command and return (returncode, stdout_bytes, stderr_bytes).
+
+    Raises RuntimeError if the command cannot be started or times out.
+    """
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+    except FileNotFoundError as e:
+        raise RuntimeError(f"Command not found: {cmd[0]}: {e}")
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise RuntimeError(
+            f"Command timed out after {timeout}s: {' '.join(cmd)}"
+        )
+    return proc.returncode, stdout, stderr
+
+
+def read_log_file(log_file, timeout=60):
+    """Read a (possibly compressed) log file via sudo, returning decoded text.
+
+    Raises RuntimeError if the file cannot be read so that failures are never
+    silently interpreted as "no logins".
+    """
+    path = os.path.join("/var/log", log_file)
+    returncode, stdout, stderr = run_command(
+        ["sudo", "-n", "cat", path], timeout=timeout
+    )
+    if returncode != 0:
+        err = stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            f"Failed to read {path} (exit code {returncode}): {err}"
+        )
+
+    if log_file.endswith(".gz"):
+        try:
+            stdout = gzip.decompress(stdout)
+        except OSError as e:
+            raise RuntimeError(f"Failed to decompress {path}: {e}")
+
+    return stdout.decode("utf-8", errors="replace")
+
+
+def read_journal_logs(timeout=120):
+    """Read SSH logs from journald when no file-based logs are available."""
+    cmd = [
+        "sudo",
+        "-n",
+        "journalctl",
+        "--no-pager",
+        "-o",
+        "short-iso",
+        "-u",
+        "ssh",
+        "-u",
+        "sshd",
+        "-u",
+        "ssh.service",
+        "-u",
+        "sshd.service",
+    ]
+    try:
+        returncode, stdout, stderr = run_command(cmd, timeout=timeout)
+    except RuntimeError as e:
+        if "Command not found" in str(e):
+            return None
+        raise
+    if returncode != 0:
+        err = stderr.decode("utf-8", errors="replace").strip()
+        if returncode == 127 or "not found" in err.lower():
+            return None
+        raise RuntimeError(f"Failed to read sshd logs from journalctl: {err}")
+    return stdout.decode("utf-8", errors="replace").splitlines()
 
 
 def parse_timestamp(timestamp_str, year_override=None):
@@ -34,8 +141,9 @@ def parse_timestamp(timestamp_str, year_override=None):
     Parse log timestamp with optional year override
 
     Args:
-        timestamp_str: Raw timestamp from log (e.g. "May  7 15:56:16")
-        year_override: Force specific year (for debugging), None for current year
+        timestamp_str: Raw timestamp from log (e.g. "May  7 15:56:16" or
+            "2026-12-01T10:00:00+08:00")
+        year_override: Force specific year (for debugging), None to infer
 
     Returns:
         datetime object
@@ -43,55 +151,99 @@ def parse_timestamp(timestamp_str, year_override=None):
     Raises:
         ValueError: If timestamp format is invalid
     """
+    ts = timestamp_str.strip()
     try:
-        # Determine year to use
-        year = year_override if year_override else datetime.now().year
-        # Combine with original timestamp
-        full_str = f"{year} {timestamp_str.strip()}"
-        # Parse standardized format
-        return datetime.strptime(full_str, "%Y %b %d %H:%M:%S")
+        # ISO-8601 timestamps (rsyslog RFC3339 / journald short-iso).
+        if re.match(r"^\d{4}-\d{2}-\d{2}T", ts):
+            iso = ts[:-1] + "+00:00" if ts.endswith("Z") else ts
+            # Normalize "+0800" to "+08:00" for Python 3.10 compatibility.
+            iso = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", iso)
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is not None:
+                # Convert to local time so dates match the server's day.
+                dt = dt.astimezone().replace(tzinfo=None)
+            if year_override:
+                dt = dt.replace(year=year_override)
+            return dt
+
+        # Classic syslog timestamps have no year. Assume the current year,
+        # but if that would place the timestamp in the future (e.g. reading
+        # December logs on January 1st), fall back to the previous year.
+        if year_override:
+            year = year_override
+        else:
+            now = datetime.now()
+            year = now.year
+
+        for candidate_year in (year, year - 1) if not year_override else (year,):
+            try:
+                dt = datetime.strptime(
+                    f"{candidate_year} {ts}", "%Y %b %d %H:%M:%S"
+                )
+            except ValueError:
+                continue
+            if year_override or dt <= datetime.now() + timedelta(days=1):
+                return dt
+        # Re-run to raise a useful error message for invalid input.
+        return datetime.strptime(f"{year} {ts}", "%Y %b %d %H:%M:%S")
     except Exception as e:
         raise ValueError(f"Failed to parse '{timestamp_str}': {str(e)}")
 
 
+def parse_lines(lines, source, sessions, year_override=None):
+    """Parse SSH session events from an iterable of log lines."""
+    matched = 0
+    for line in lines:
+        match = SESSION_LINE_RE.search(line)
+        if match:
+            timestamp_str, pid, action, username = match.groups()
+            try:
+                timestamp = parse_timestamp(timestamp_str, year_override)
+                sessions[(username, pid)].append((timestamp, action))
+                matched += 1
+            except ValueError as e:
+                sys.stderr.write(f"[WARN] {source}: {str(e)}\n")
+    return matched
+
+
 def parse_secure_logs():
     """
-    Parse all SSH session events from secure logs
+    Parse all SSH session events from auth logs
 
     Returns:
         dict { (username, pid): [(timestamp, action)] }
     """
     sessions = defaultdict(list)
     year_override = None
+    log_files = get_secure_logs()
+    total_matched = 0
 
-    for log_file in get_secure_logs():
-        try:
-            result = subprocess.Popen(
-                ["sudo", "cat", "/var/log/" + log_file],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                universal_newlines=True,
-                encoding="utf-8",
-                errors="replace",
+    if log_files:
+        for log_file in log_files:
+            # Fail loudly if a log cannot be read (e.g. sudo needs a
+            # password): otherwise the user would silently get zero minutes.
+            content = read_log_file(log_file)
+            total_matched += parse_lines(
+                content.splitlines(), log_file, sessions, year_override
+            )
+    else:
+        journal_lines = read_journal_logs()
+        if journal_lines is not None:
+            print("No auth log files found; reading SSH logs from journalctl")
+            total_matched += parse_lines(
+                journal_lines, "journalctl", sessions, year_override
+            )
+        else:
+            raise RuntimeError(
+                "No SSH authentication logs found in /var/log "
+                "(secure* / auth.log*) and journalctl is unavailable"
             )
 
-            for line in result.stdout:
-                match = re.search(
-                    r"^(\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}).*?"  # Timestamp
-                    r"sshd\[(\d+)\]:.*"  # Pid
-                    r"pam_unix\(sshd:session\): session (opened|closed)"  # Event type
-                    r" for user (\w+)",  # Username
-                    line,
-                )
-                if match:
-                    timestamp_str, pid, action, username = match.groups()
-                    try:
-                        timestamp = parse_timestamp(timestamp_str, year_override)
-                        sessions[(username, pid)].append((timestamp, action))
-                    except ValueError as e:
-                        sys.stderr.write(f"[WARN] {log_file}: {str(e)}\n")
-        except Exception as e:
-            sys.stderr.write(f"[ERROR] Failed to read {log_file}: {str(e)}\n")
+    if total_matched == 0:
+        raise RuntimeError(
+            "Parsed 0 SSH session events from the available logs; "
+            "the log format or log source is likely unsupported"
+        )
 
     return sessions
 
@@ -163,15 +315,21 @@ def calculate_daily_usage(sessions, target_date):
 
 def get_all_users():
     """Get all system users with UID >= 1000"""
-    users = set()
-    with os.popen("getent passwd {1000..60000} | cut -d: -f1") as f:
-        users.update(line.strip() for line in f if line.strip())
-    return users
+    import pwd
+
+    return {
+        entry.pw_name
+        for entry in pwd.getpwall()
+        if 1000 <= entry.pw_uid <= 60000
+    }
 
 
 def generate_report(daily_usage, target_date):
     """Print formatted usage report"""
-    print(f"\nSSH Login Duration Report for {target_date.strftime('%Y-%m-%d')}")
+    print(
+        f"\nSSH Login Duration Report for {target_date.strftime('%Y-%m-%d')}",
+        flush=True,
+    )
     print("=" * 50)
     print("{:<20} {:<10}".format("Username", "Minutes"))
     print("-" * 30)
@@ -193,7 +351,7 @@ def get_existing_usernames(csv_file):
         return headers[1:]  # Exclude first column ('date')
 
 
-def write_to_csv(daily_usage, target_date):
+def write_to_csv(daily_usage, target_date, overwrite=False):
     """Write login data to CSV file with dynamic header management"""
     this_dir = os.path.dirname(os.path.abspath(__file__))
     csv_file = os.path.join(this_dir, "..", "ssh_login_minutes.csv")
@@ -244,15 +402,24 @@ def write_to_csv(daily_usage, target_date):
             with open(csv_file, "r") as infile:
                 reader = csv.DictReader(infile)
                 for row in reader:
+                    # If the date we want to update has been in the csv, either owing to our
+                    # pull request or push, we should skip the appending of row_data
+                    # (unless explicitly recalculating an existing row).
+                    if row["date"] == row_data["date"]:
+                        should_append_row_data = False
+                        if overwrite:
+                            writer.writerow(
+                                {
+                                    u: row_data.get(u, 0.00)
+                                    for u in fieldnames
+                                }
+                            )
+                            continue
+
                     new_row = {"date": row["date"]}
                     for username in all_usernames:
                         new_row[username] = row.get(username, 0.00)
                     writer.writerow(new_row)
-
-                    # If the date we want to update has been in the csv, either owing to our
-                    # pull request or push, we should skip the appending of row_data.
-                    if new_row["date"] == row_data["date"]:
-                        should_append_row_data = False
 
         # Write new data
         if should_append_row_data:
@@ -350,6 +517,33 @@ def parse_existing_csv():
     return missing_dates
 
 
+def parse_zero_dates():
+    """Find existing dates whose values are all zero so they can be repaired
+    once the correct logs are available."""
+    this_dir = os.path.dirname(os.path.abspath(__file__))
+    csv_path = os.path.join(this_dir, "..", "ssh_login_minutes.csv")
+    if not os.path.exists(csv_path):
+        return []
+
+    yesterday = datetime.now().date() - timedelta(days=1)
+    zero_dates = []
+    with open(csv_path, "r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            try:
+                date = datetime.strptime(row["date"], "%Y-%m-%d").date()
+                values = [
+                    float(v)
+                    for k, v in row.items()
+                    if k != "date" and v not in (None, "")
+                ]
+            except (ValueError, KeyError):
+                continue
+            if date <= yesterday and all(v == 0 for v in values):
+                zero_dates.append(date.strftime("%Y-%m-%d"))
+    return zero_dates
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Calculate daily SSH login duration per user",
@@ -383,22 +577,53 @@ def main():
             generate_report(daily_usage, target_date)
 
             # Write to CSV
-            write_to_csv(daily_usage, target_date)
+            write_to_csv(daily_usage, target_date, overwrite=True)
             sort_csv_by_date()
         else:
             # Parse existing CSV to find missing dates
             missing_dates = parse_existing_csv()
+            missing_set = set(missing_dates)
+
+            # Also repair existing all-zero rows (e.g. written while the
+            # server logs were unreadable) if the logs now contain data.
+            # Only consider dates covered by the available log files.
+            event_dates = [
+                ts.date() for events in sessions.values() for ts, _ in events
+            ]
+            min_log_date = min(event_dates) if event_dates else None
+            zero_dates = [
+                d
+                for d in parse_zero_dates()
+                if d not in missing_set
+                and (
+                    min_log_date is None
+                    or datetime.strptime(d, "%Y-%m-%d").date() >= min_log_date
+                )
+            ]
+            print(
+                f"Log coverage starts at {min_log_date}; "
+                f"repairing {len(zero_dates)} zero-value date(s)",
+                flush=True,
+            )
+            dates_to_process = sorted(missing_set | set(zero_dates))
 
             # Calculate and add each missing date
-            for missing_date in missing_dates:
-                target_date = datetime.strptime(missing_date, "%Y-%m-%d").date()
+            for date_str in dates_to_process:
+                target_date = datetime.strptime(date_str, "%Y-%m-%d").date()
                 daily_usage = calculate_daily_usage(sessions, target_date)
+
+                is_missing = date_str in missing_set
+                if not is_missing and not daily_usage:
+                    # No log data for this day; keep the existing row.
+                    continue
 
                 # Generate report
                 generate_report(daily_usage, target_date)
 
                 # Write to CSV
-                write_to_csv(daily_usage, target_date)
+                write_to_csv(
+                    daily_usage, target_date, overwrite=not is_missing
+                )
                 sort_csv_by_date()
     except Exception as e:
         sys.stderr.write(f"[ERROR] {str(e)}\n")
